@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const fmt = (value) => Number.isFinite(Number(value)) ? Math.round(Number(value)).toLocaleString('en-US') : '—';
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const localized = (zh, en) => window.i18n?.lang === 'en' ? en : zh;
 
 let backend = 'auto';
 let intervalMs = 1200;
@@ -159,6 +160,103 @@ function tokenUsage(inference) {
   set('tokenNote', Number.isFinite(Number(total)) ? (slots.active ? '当前推理实时统计' : '最近一次推理统计') : '等待后端返回 token 明细');
 }
 
+function threadValue(value) {
+  return Number.isFinite(Number(value)) ? fmt(value) : '—';
+}
+
+const PREFILL_THREAD_STATES = new Set(['reading', 'prefill', 'prefilling']);
+const GENERATING_THREAD_STATES = new Set(['generating', 'decoding', 'processing', 'running', 'writing']);
+
+function threadState(thread) {
+  const state = String(thread.state || '').toLowerCase();
+  if (thread.queued || ['queued', 'waiting', 'pending'].includes(state)) return localized('排队中', 'queued');
+  if (!thread.active) return localized('空闲', 'idle');
+  if (PREFILL_THREAD_STATES.has(state)) return localized('预填充', 'prefill');
+  if (GENERATING_THREAD_STATES.has(state) || !state) return localized('推理中', 'running');
+  return localized('处理中', 'processing');
+}
+
+function renderThreadViews(inference) {
+  const slots = inference?.slots || {};
+  const threads = Array.isArray(slots.threads) ? slots.threads.slice(0, 3) : [];
+  const multi = Boolean(inference?.connected && inference?.loaded && threads.length > 1);
+  const contextCard = document.querySelector('.context-card, .context-panel');
+  const sessionCard = document.querySelector('.session-card, .session-strip');
+  const sessionHost = sessionCard?.querySelector('.session-summary') || sessionCard;
+  let contextGrid = $('threadContextGrid');
+  let sessionGrid = $('threadSessionGrid');
+
+  if (!multi) {
+    contextCard?.classList.remove('thread-mode');
+    sessionCard?.classList.remove('thread-mode');
+    if (contextGrid) contextGrid.hidden = true;
+    if (sessionGrid) sessionGrid.hidden = true;
+    set('tokenUsageTitle', localized('会话用量', 'Session usage'));
+    return;
+  }
+
+  if (!contextGrid && contextCard) {
+    contextGrid = document.createElement('div');
+    contextGrid.id = 'threadContextGrid';
+    contextGrid.className = 'thread-context-grid';
+    contextCard.insertBefore(contextGrid, contextCard.querySelector('.activity-card'));
+  }
+  if (!sessionGrid && sessionHost) {
+    sessionGrid = document.createElement('div');
+    sessionGrid.id = 'threadSessionGrid';
+    sessionGrid.className = 'thread-session-grid';
+    sessionHost.insertBefore(sessionGrid, sessionHost.querySelector('.summary-total-wrap, .session-summary-total'));
+  }
+
+  contextCard?.classList.add('thread-mode');
+  sessionCard?.classList.add('thread-mode');
+  if (contextGrid) contextGrid.hidden = false;
+  if (sessionGrid) sessionGrid.hidden = false;
+  set('tokenUsageTitle', localized(`会话用量 · ${threads.length}线程`, `Session usage · ${threads.length} threads`));
+  const activeThreads = Number(slots.activeThreads) || 0;
+  const queuedThreads = Number(slots.queuedThreads ?? slots.queued) || 0;
+  const concurrencyLabel = queuedThreads > 0
+    ? localized(`${activeThreads} 运行 · ${queuedThreads} 排队`, `${activeThreads} running · ${queuedThreads} queued`)
+    : localized(`${activeThreads} 个线程活跃`, `${activeThreads} active threads`);
+  set('tokenNote', concurrencyLabel + (slots.threadDetailsAvailable
+    ? localized(' · 逐线程实时统计', ' · per-thread live stats')
+    : localized(' · 等待后端逐线程明细', ' · waiting for backend per-thread detail')));
+
+  if (contextGrid) {
+    contextGrid.innerHTML = threads.map((thread) => {
+      const used = Number(thread.used);
+      const total = Number(thread.total);
+      const percent = Number.isFinite(used) && Number.isFinite(total) && total > 0 ? clamp(used / total * 100, 0, 100) : 0;
+      return `<article class="thread-context${thread.active ? ' is-active' : ''}" title="Maya 线程 ${thread.id}">
+        <header><b>T${thread.id}</b><span>${threadState(thread)}</span></header>
+        <strong>${Number.isFinite(used) ? fmt(used) : '—'}<small>${Number.isFinite(total) ? `/ ${fmt(total)}` : ''}</small></strong>
+        <div class="meter"><i style="width:${percent.toFixed(1)}%"></i></div>
+        <p>${Number.isFinite(used) && Number.isFinite(total)
+          ? localized(`${percent.toFixed(1)}% · 剩余 ${fmt(Math.max(0, total - used))}`, `${percent.toFixed(1)}% · ${fmt(Math.max(0, total - used))} free`)
+          : thread.queued ? localized('等待分配上下文', 'waiting for context')
+            : thread.active ? localized('等待线程上下文', 'waiting for thread context')
+            : localized('未分配请求', 'no request')}</p>
+      </article>`;
+    }).join('');
+  }
+
+  if (sessionGrid) {
+    sessionGrid.innerHTML = threads.map((thread) => {
+      const input = Number(thread.promptTokens);
+      const output = Number(thread.predictedTokens);
+      const total = Number.isFinite(input) && Number.isFinite(output) ? input + output : Number(thread.used);
+      return `<article class="thread-session${thread.active ? ' is-active' : ''}" title="Maya 线程 ${thread.id} 会话用量">
+        <header><b>T${thread.id}</b><span>${threadState(thread)}</span></header>
+        <div class="thread-session-total"><strong>${threadValue(total)}</strong><small>${localized('合计 TOKEN', 'TOTAL TOKENS')}</small></div>
+        <div class="thread-session-breakdown">
+          <div><span>${localized('输入', 'INPUT')}</span><b>${threadValue(input)}</b></div>
+          <div><span>${localized('输出', 'OUTPUT')}</span><b>${threadValue(output)}</b></div>
+        </div>
+      </article>`;
+    }).join('');
+  }
+}
+
 function activityFor(inference, slots) {
   if (!inference?.connected) return { state: 'offline', label: '后端未连接', detail: '等待本机推理服务上线' };
   if (!inference?.loaded || !inference?.model) return { state: 'unloaded', label: '模型未加载', detail: '等待本机后端加载模型' };
@@ -184,9 +282,19 @@ function inference(inference) {
   }
   set('backendName', inference?.backend || '等待后端');
   set('modelStatus', loaded ? '在线' : '未加载模型');
-  set('modelName', loaded ? inference.model : '【未加载模型】');
-  if ($('modelName')) $('modelName').title = loaded ? inference.model : '未加载模型';
-  set('modelMeta', loaded ? `${inference.url || '本机后端'} · ${activity.label}` : '等待本机后端上报模型参数');
+  const threadCount = Number(slots.threadCount);
+  const threadBadge = loaded && Number.isFinite(threadCount) && threadCount > 1
+    ? localized(`【${threadCount}线程】`, `[${threadCount} threads]`)
+    : '';
+  const modelTitle = loaded ? `${inference.model}${threadBadge ? ` ${threadBadge}` : ''}` : '【未加载模型】';
+  set('modelName', modelTitle);
+  if ($('modelName')) $('modelName').title = loaded
+    ? `${inference.model}${threadBadge ? ` · ${localized(`${threadCount}线程`, `${threadCount} threads`)}` : ''}`
+    : localized('未加载模型', 'Model not loaded');
+  const modelCount = Number(details.modelCount);
+  set('modelMeta', loaded
+    ? `${inference.url || '本机后端'} · ${activity.label}${Number.isFinite(modelCount) && modelCount > 1 ? localized(` · 后端 ${modelCount} 个模型`, ` · ${modelCount} models`) : ''}`
+    : '等待本机后端上报模型参数');
   set('modelArch', loaded ? (details.architecture || '—') : '—');
   set('modelQuant', loaded ? (details.quantization || details.kvType || '—') : '—');
   set('modelContext', loaded && details.contextLength ? `${fmt(details.contextLength)} tokens` : '—');
@@ -265,6 +373,7 @@ function apply(data) {
   gpus(data.gpus);
   inference(data.inference);
   tokenUsage(data.inference);
+  renderThreadViews(data.inference);
   window.renderDailyStats?.(data.inference?.daily);
   const options = [{ key: 'auto', name: '自动' }, ...(data.inference?.backends || []).map((item) => ({ key: item.key, name: `${item.name}${item.loaded ? ' · 已加载' : ''}` }))];
   $('backendSelect').innerHTML = options.map((option) => `<option value="${option.key}">${option.name}</option>`).join('');

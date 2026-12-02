@@ -128,3 +128,29 @@ body.fixed-fit{background-color:var(--meadow-2)}
 .page-stage .inference-grid{grid-template-columns:1.38fr .68fr .68fr 1.2fr;height:220px}.page-stage .context-panel{grid-column:auto;min-height:0}.page-stage .model-panel{min-height:0}.page-stage .model-spec-row{display:grid;grid-template-columns:auto auto auto auto minmax(112px,1fr);flex-wrap:nowrap;gap:8px 13px}
 .page-stage .session-strip{grid-template-columns:1.25fr 2.1fr .8fr}.page-stage .session-strip>div{border-bottom:0}.page-stage .session-foot{align-items:flex-end;text-align:right}.page-stage .trellis{display:block}.page-stage .privacy-line span:last-child{display:inline}
 .page-stage .cpu-title h2{font-size:23px}.page-stage .daily-parts strong{font-size:21px}.page-stage .gpu-card h3{font-size:21px}.page-stage .gpu-stats strong{font-size:17px}.page-stage .model-panel h2{font-size:22px}.page-stage .metric-panel>strong{font-size:39px}.page-stage .context-number strong{font-size:33px}.page-stage .session-summary-total strong{font-size:30px}
+
+/* Maya 1–3 线程：沿用原卡片，只把聚合读数换成逐槽读数。 */
+.context-panel.thread-mode>.context-number,.context-panel.thread-mode>.meter{display:none}
+.thread-context-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:6px;flex:1;min-height:0;margin-top:8px}
+.thread-context{display:flex;flex-direction:column;min-width:0;padding:7px 6px;border:1px solid rgba(166,198,157,.78);border-radius:9px;background:rgba(195,221,189,.58)}
+.thread-context.is-active{border-color:var(--emerald);box-shadow:inset 0 0 0 1px rgba(47,125,79,.14)}
+.thread-context header,.thread-session header{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0}
+.thread-context header b,.thread-session header b{color:var(--emerald);font:700 9px var(--mono)}
+.thread-context header span,.thread-session header span{overflow:hidden;color:var(--muted);font:7px var(--mono);text-overflow:ellipsis;white-space:nowrap}
+.thread-context>strong{display:block;margin:6px 0 5px;overflow:hidden;color:var(--deep);font:600 14px/1 var(--mono);letter-spacing:-.03em;text-overflow:ellipsis;white-space:nowrap}
+.thread-context>strong small{color:var(--muted);font:6.5px var(--mono)}
+.thread-context .meter{height:4px;margin:0}
+.thread-context p{margin:auto 0 0;padding-top:4px;overflow:hidden;color:var(--muted);font:6.5px var(--mono);text-overflow:ellipsis;white-space:nowrap}
+.session-strip.thread-mode .session-summary{display:block;width:100%}
+.session-strip.thread-mode .session-summary-total,.session-strip.thread-mode .session-summary-parts{display:none}
+.thread-session-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:7px;width:100%}
+.thread-session{display:flex;flex-direction:column;min-width:0;padding:7px 8px;border:1px solid rgba(166,198,157,.78);border-radius:9px;background:rgba(195,221,189,.58)}
+.thread-session.is-active{border-color:var(--emerald);box-shadow:inset 0 0 0 1px rgba(47,125,79,.14)}
+.thread-session-total{margin:6px 0 5px;text-align:center}
+.thread-session-total strong{display:block;overflow:hidden;color:var(--sun);font:600 26px/.95 var(--mono);letter-spacing:-.045em;text-overflow:ellipsis;white-space:nowrap}
+.thread-session-total small{display:block;margin-top:3px;color:var(--muted);font:6px var(--mono);letter-spacing:.07em}
+.thread-session-breakdown{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin-top:auto}
+.thread-session-breakdown>div{min-width:0;padding:5px 3px;border:1px solid rgba(166,198,157,.64);border-radius:7px;text-align:center;background:rgba(237,246,232,.58)}
+.thread-session-breakdown span{display:block;color:var(--muted);font:6.5px var(--mono)}
+.thread-session-breakdown b{display:block;margin-top:3px;overflow:hidden;color:var(--emerald);font:600 14px/1 var(--mono);letter-spacing:-.025em;text-overflow:ellipsis;white-space:nowrap}
+.thread-session-breakdown>div:last-child b{color:var(--blossom)}

@@ -20,7 +20,7 @@ const MIME = {
 const DEFAULT_BACKEND_SETTINGS = Object.freeze({
   vllmUrl: process.env.VLLM_URL || 'http://127.0.0.1:8080',
   strataUrl: process.env.STRATA_URL || 'http://127.0.0.1:8081',
-  mayaUrl: process.env.MAYA_URL || 'http://127.0.0.1:8082',
+  mayaUrl: process.env.MAYA_URL || 'http://127.0.0.1:8083',
   llamaUrl: process.env.LLAMA_URL || 'http://127.0.0.1:8089',
   lmStudioUrl: process.env.LMSTUDIO_URL || 'http://127.0.0.1:1234',
 });
@@ -319,9 +319,14 @@ function readLmStudioLogStats() {
       return Number.isFinite(value) ? value : 0;
     };
     const stats = { promptTokens: null, predictedTokens: null, promptSpeed: null, generationSpeed: null, taskId: null, updatedAt: 0, activeAt: 0 };
+    const activeTaskIds = new Set();
+    const now = Date.now();
     for (const line of lines) {
+      const timestamp = parseTime(line);
+      const anyTask = line.match(/\btask\s+(\d+)\b/);
+      if (anyTask && timestamp > 0 && now - timestamp <= 10000) activeTaskIds.add(anyTask[1]);
       if (!line.includes('slot print_timing:')) continue;
-      const at = parseTime(line);
+      const at = timestamp;
       const task = line.match(/\|\s*task\s+(\d+)/);
       if (task) stats.taskId = task[1];
       let match = line.match(/prompt eval time\s*=\s*([\d.]+)\s*ms\s*\/\s*(\d+)\s*tokens\s*\([^,]+,\s*([\d.]+)\s*tokens per second/);
@@ -357,6 +362,7 @@ function readLmStudioLogStats() {
     if (!stats.updatedAt) return null;
     const active = stats.activeAt > 0 && Date.now() - stats.activeAt < 10000;
     const value = {
+      activeClientCount: activeTaskIds.size || (active ? 1 : 0),
       promptTokens: Number.isFinite(stats.promptTokens) ? stats.promptTokens : null,
       predictedTokens: Number.isFinite(stats.predictedTokens) ? stats.predictedTokens : null,
       generationSpeed: Number.isFinite(stats.generationSpeed) ? stats.generationSpeed : null,
@@ -775,23 +781,39 @@ async function probeTarget(target) {
     } catch (_) {}
     let slots = null;
     let derived = null;
+    let slotPayload = [];
+    let slotProps = null;
     if (loaded) {
-      try {
-        const slotsResponse = await fetch(`${target.url}/slots`, { signal: AbortSignal.timeout(700) });
-        if (slotsResponse.ok) {
-          const slotPayload = await slotsResponse.json();
-          slots = parseSlots(slotPayload);
-          if (target.type === 'llama') {
-            derived = deriveLlamaMetrics(slotPayload, model?.id || null);
-            metrics = {
-              ...(metrics || {}),
-              promptSpeed: Number.isFinite(derived.promptSpeed) ? derived.promptSpeed : (metrics?.promptSpeed ?? null),
-              generationSpeed: Number.isFinite(derived.generationSpeed) ? derived.generationSpeed : (metrics?.generationSpeed ?? null),
-            };
-          }
-        }
-      } catch (_) {}
+      const [fetchedSlots, fetchedProps] = await Promise.all([
+        fetch(`${target.url}/slots`, { signal: AbortSignal.timeout(700) })
+          .then((response) => response.ok ? response.json() : [])
+          .catch(() => []),
+        readSlotProperties(target.url),
+      ]);
+      slotPayload = slotArray(fetchedSlots);
+      slotProps = fetchedProps;
+      slots = parseSlots(slotPayload);
+      if (target.type === 'llama') {
+        derived = deriveLlamaMetrics(slotPayload, model?.id || null);
+        metrics = {
+          ...(metrics || {}),
+          promptSpeed: Number.isFinite(derived.promptSpeed) ? derived.promptSpeed : (metrics?.promptSpeed ?? null),
+          generationSpeed: Number.isFinite(derived.generationSpeed) ? derived.generationSpeed : (metrics?.generationSpeed ?? null),
+        };
+      }
     }
+    const genericActiveCount = slots?.activeSlotCount ?? 0;
+    const genericQueuedCount = slots?.queuedSlotCount ?? 0;
+    const genericThreadSnapshot = loaded ? backendThreadSnapshot(null, slotPayload, {
+      threadCount: Number(slotProps?.total_slots) || slotPayload.length || 1,
+      activeCount: genericActiveCount,
+      queuedCount: genericQueuedCount,
+      busy: Boolean(slots?.active),
+      promptTokens: slots?.promptTokens ?? null,
+      predictedTokens: slots?.predictedTokens ?? null,
+      used: slots?.used ?? null,
+      total: slots?.total ?? null,
+    }) : null;
     if (target.type === 'llama') {
       // 今日累计：优先用 /metrics 的累计计数；没开 --metrics 就退回 /slots 的 token 增量。
       if (metricsCounters) syncDailyCounters('llama', metricsCounters.promptTokens, metricsCounters.generatedTokens, null, metricsStart);
@@ -805,8 +827,23 @@ async function probeTarget(target) {
       url: target.url,
       model: model?.id || null,
       metrics,
-      slots,
-      details: null,
+      slots: slots && genericThreadSnapshot ? {
+        ...slots,
+        parallel: genericThreadSnapshot.threadCount,
+        queued: genericThreadSnapshot.queuedThreads,
+        activeRequests: genericThreadSnapshot.activeThreads,
+        queuedThreads: genericThreadSnapshot.queuedThreads,
+        threadCount: genericThreadSnapshot.threadCount,
+        activeThreads: genericThreadSnapshot.activeThreads,
+        threadDetailsAvailable: genericThreadSnapshot.detailsAvailable,
+        threads: genericThreadSnapshot.threads,
+      } : slots,
+      details: genericThreadSnapshot ? {
+        ...threadDetailsFor(genericThreadSnapshot),
+        displayName: model?.id || null,
+        backend: target.name,
+        contextLength: slots?.total ?? null,
+      } : null,
       key: target.key,
       daily: target.type === 'llama' ? dailyTokensPayload(metricsCounters ? 'llama.cpp /metrics 增量' : 'llama.cpp /slots 增量') : null,
     };
@@ -835,15 +872,207 @@ async function readMayaStatus(base) {
   }
 }
 
+async function readModelList(base, headers = {}) {
+  try {
+    const response = await fetch(`${base}/v1/models`, { headers, signal: AbortSignal.timeout(900) });
+    if (!response.ok) return [];
+    const payload = await response.json();
+    if (Array.isArray(payload?.data)) return payload.data.filter((model) => model && model.id);
+    if (Array.isArray(payload?.models)) return payload.models.filter((model) => model && (model.id || model.key));
+    return [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function readSlotArray(base, headers = {}) {
+  try {
+    const response = await fetch(`${base}/slots`, { headers, signal: AbortSignal.timeout(900) });
+    if (!response.ok) return [];
+    const payload = await response.json();
+    return Array.isArray(payload) ? payload : Array.isArray(payload?.slots) ? payload.slots : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function readSlotProperties(base, headers = {}) {
+  try {
+    const response = await fetch(`${base}/props`, { headers, signal: AbortSignal.timeout(900) });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+const PROCESSING_SLOT_STATES = new Set(['reading', 'prefill', 'prefilling', 'generating', 'processing', 'decoding', 'running', 'busy', 'writing']);
+const QUEUED_SLOT_STATES = new Set(['queued', 'waiting', 'pending', 'admitting']);
+
+function slotArray(payload) {
+  return Array.isArray(payload) ? payload : Array.isArray(payload?.slots) ? payload.slots : [];
+}
+
+function slotIdentifier(slot, fallbackIndex) {
+  const value = Number(slot?.id ?? slot?.slot ?? slot?.slot_id ?? slot?.task_id);
+  return Number.isFinite(value) ? value : fallbackIndex;
+}
+
+function slotState(slot) {
+  const raw = slot?.state ?? slot?.status;
+  if (typeof raw === 'number') return raw === 1 ? 'processing' : raw === 2 ? 'queued' : 'idle';
+  return typeof raw === 'string' ? raw.toLowerCase() : '';
+}
+
+function slotActive(slot) {
+  const flag = slot?.is_processing ?? slot?.processing ?? slot?.active ?? slot?.busy;
+  if (flag === true) return true;
+  if (flag !== undefined && flag !== false && Number(flag) > 0) return true;
+  return PROCESSING_SLOT_STATES.has(slotState(slot));
+}
+
+function slotQueued(slot) {
+  if (slotActive(slot)) return false;
+  const flag = slot?.queued ?? slot?.waiting;
+  if (flag === true) return true;
+  return QUEUED_SLOT_STATES.has(slotState(slot));
+}
+
+function backendThreadCapacity({ configured, slotCount = 0, activeCount = 0, queuedCount = 0 }) {
+  const values = [configured, slotCount, activeCount, activeCount + queuedCount]
+    .map((value) => Number(value))
+    .filter(Number.isFinite);
+  return Math.max(1, Math.min(3, values.length ? Math.max(...values) : 1));
+}
+
+function backendThreadSnapshot(payload, slots, aggregate) {
+  const number = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
+  const usageKeys = [
+    'prompt_tokens', 'promptTokens', 'n_prompt_tokens', 'input_tokens', 'inputTokens',
+    'generated', 'generated_tokens', 'output_tokens', 'output', 'predicted_tokens',
+    'n_tokens_predicted', 'tokens_predicted', 'n_decoded', 'completion_tokens',
+    'n_ctx_used', 'context_used', 'context_tokens', 'held_tokens', 'used',
+  ];
+  const hasUsage = (item) => item && typeof item === 'object' && usageKeys.some((key) => number(item[key]) !== null);
+  const baseSlots = slotArray(slots);
+  const detailedCandidates = [
+    payload?.live?.slots,
+    payload?.live?.threads,
+    payload?.live?.slot_metrics,
+    payload?.threads,
+    payload?.slots,
+    payload?.active_requests,
+  ].filter(Array.isArray);
+  const detailed = detailedCandidates.find((items) => items.length && items.some(hasUsage));
+  const sourceLength = detailed?.length ?? baseSlots.length;
+  const detailedActive = detailed ? detailed.filter(slotActive).length : 0;
+  const baseActive = baseSlots.filter(slotActive).length;
+  const detailedQueued = detailed ? detailed.filter(slotQueued).length : 0;
+  const baseQueued = baseSlots.filter(slotQueued).length;
+  const activeCount = Math.max(0, Math.min(3, number(aggregate.activeCount) ?? 0, detailedActive, baseActive));
+  const queuedCount = Math.max(0, Math.min(3, number(aggregate.queuedCount) ?? 0, detailedQueued, baseQueued));
+  const threadCount = backendThreadCapacity({
+    configured: aggregate.threadCount,
+    slotCount: Math.max(baseSlots.length, sourceLength),
+    activeCount,
+    queuedCount,
+  });
+  const sourceHasData = Boolean(detailed?.length || baseSlots.length);
+  const sourceActiveDetected = Boolean(detailed?.length ? detailedActive > 0 : baseActive > 0);
+
+  const threadFor = (index) => {
+    const detailAt = (items) => items?.find((item, itemIndex) => slotIdentifier(item, itemIndex) === index) || items?.[index];
+    const detail = detailAt(detailed);
+    const base = baseSlots.find((item, itemIndex) => slotIdentifier(item, itemIndex) === index) || baseSlots[index];
+    const slot = { ...(base && typeof base === 'object' ? base : {}), ...(detail && typeof detail === 'object' ? detail : {}) };
+    const flat = {
+      ...slot,
+      ...(slot.metrics && typeof slot.metrics === 'object' ? slot.metrics : {}),
+      ...(slot.request && typeof slot.request === 'object' ? slot.request : {}),
+      ...(slot.progress && typeof slot.progress === 'object' ? slot.progress : {}),
+      ...(slot.status && typeof slot.status === 'object' ? slot.status : {}),
+    };
+    const state = slotState(flat);
+    const explicitActive = sourceHasData ? slotActive(flat) : false;
+    const active = explicitActive || (!sourceActiveDetected && index < activeCount);
+    const explicitQueued = sourceHasData ? slotQueued(flat) : index >= activeCount && index < activeCount + queuedCount;
+    const queued = !active && explicitQueued;
+    const effectiveState = active ? (state && state !== 'idle' ? state : 'processing') : queued ? 'queued' : state || 'idle';
+    const detailsKnown = hasUsage(flat);
+    const useAggregate = !detailsKnown && activeCount + queuedCount <= 1 && index === 0;
+
+    let promptTokens = number(flat.n_prompt_tokens ?? flat.prompt_tokens ?? flat.promptTokens
+      ?? flat.input_tokens ?? flat.inputTokens);
+    let predictedTokens = number(flat.n_tokens_predicted ?? flat.tokens_predicted ?? flat.predicted_tokens
+      ?? flat.output_tokens ?? flat.generated ?? flat.generated_tokens ?? flat.completion_tokens);
+    let used = number(flat.n_ctx_used ?? flat.context_used ?? flat.context_tokens ?? flat.held_tokens ?? flat.used);
+    if (useAggregate && (active || !aggregate.busy)) {
+      promptTokens = aggregate.promptTokens;
+      predictedTokens = aggregate.predictedTokens;
+      used = aggregate.used;
+    }
+    if (used === null && promptTokens !== null && predictedTokens !== null) used = promptTokens + predictedTokens;
+    if (predictedTokens === null && used !== null && promptTokens !== null) predictedTokens = Math.max(0, used - promptTokens);
+    if (promptTokens === null && used !== null && predictedTokens !== null) promptTokens = Math.max(0, used - predictedTokens);
+
+    return {
+      id: index + 1,
+      slotId: slotIdentifier(flat, index),
+      active,
+      queued,
+      state: effectiveState,
+      promptTokens,
+      predictedTokens,
+      used,
+      total: number(flat.n_ctx ?? flat.context_length ?? flat.context_total) ?? aggregate.total,
+      speed: number(flat.tok_s ?? flat.tokens_per_second ?? flat.generation_tok_s),
+      detailsKnown: detailsKnown || useAggregate,
+    };
+  };
+
+  const threads = Array.from({ length: threadCount }, (_, index) => threadFor(index));
+  return {
+    threads,
+    threadCount,
+    activeThreads: threads.filter((thread) => thread.active).length,
+    queuedThreads: threads.filter((thread) => thread.queued).length,
+    detailsAvailable: threads.some((thread) => thread.detailsKnown || Number.isFinite(thread.used)),
+    source: detailed?.length ? 'slots' : threads.some((thread) => thread.detailsKnown) ? 'aggregate' : 'slots',
+  };
+}
+
+function threadDetailsFor(snapshot) {
+  const threadBadge = snapshot.threadCount > 1 ? `【${snapshot.threadCount}线程】` : '';
+  return {
+    threadCount: snapshot.threadCount,
+    activeThreads: snapshot.activeThreads,
+    queuedThreads: snapshot.queuedThreads,
+    threadDetailsAvailable: snapshot.detailsAvailable,
+    threads: snapshot.threads,
+    threadBadge,
+    badge: threadBadge,
+  };
+}
+
+async function readMayaModels(base) {
+  return readModelList(base, strataHeaders);
+}
+
+async function readMayaSlots(base) {
+  return readSlotArray(base, strataHeaders);
+}
+
 // Maya 的 /metrics 是 JSON：live 是本请求的实时进度，last_timings 保留最近一次完成结果。
 async function probeMaya(target, known = null, modelId = null) {
   const status = known || await readMayaStatus(target.url);
   if (!status) return null;
-  let payload = null;
-  try {
-    const response = await fetch(`${target.url}/metrics`, { headers: strataHeaders, signal: AbortSignal.timeout(900) });
-    if (response.ok) payload = await response.json();
-  } catch (_) {}
+  const [payload, models, slotPayload] = await Promise.all([
+    fetch(`${target.url}/metrics`, { headers: strataHeaders, signal: AbortSignal.timeout(900) })
+      .then((response) => response.ok ? response.json() : null)
+      .catch(() => null),
+    readMayaModels(target.url),
+    readMayaSlots(target.url),
+  ]);
 
   const number = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
   const live = payload?.live || null;
@@ -852,6 +1081,10 @@ async function probeMaya(target, known = null, modelId = null) {
   const timings = status.last_timings || null;
   const state = typeof live?.state === 'string' ? live.state : null;
   const busy = state === 'generating' || state === 'reading' || state === 'prefill' || state === 'prefilling';
+  const selectedModel = models.find((model) => model.id === (status.model || modelId))
+    || models.find((model) => model.status?.value === 'loaded')
+    || models[0]
+    || null;
 
   // Maya 的 last_timings.prompt_n 只算本次新增读取的 token；缓存复用数在 cache_n。
   // 上下文占用要显示完整 prompt，所以空闲时两者相加。
@@ -864,7 +1097,8 @@ async function probeMaya(target, known = null, modelId = null) {
   const generationSpeed = (state === 'generating' ? number(live?.tok_s) : null) ?? number(timings?.predicted_per_second);
   const promptSpeed = (busy ? number(live?.prefill_tok_s_mean) : null) ?? number(timings?.prompt_per_second);
   const used = promptTokens !== null && predictedTokens !== null ? promptTokens + predictedTokens : null;
-  const total = number(status.cache_max_tokens) ?? number(engine.max_context) ?? null;
+  const total = number(status.cache_max_tokens) ?? number(selectedModel?.meta?.n_ctx)
+    ?? number(selectedModel?.context_length) ?? number(engine.max_context) ?? null;
 
   if (totals) {
     const fullPrompt = number(totals.prompt_tokens);
@@ -883,12 +1117,31 @@ async function probeMaya(target, known = null, modelId = null) {
   }
   const modelLabel = engine.model_label || status.model_label || null;
   const labelParts = typeof modelLabel === 'string' ? modelLabel.split(' · ') : [];
-  const architecture = labelParts.length ? labelParts[0] : 'DeepSeek V4.1';
+  const currentModel = status.model || selectedModel?.id || modelId || engine.model || null;
+  const architecture = engine.model || labelParts[0] || currentModel || null;
   const quantization = labelParts.length > 1 ? labelParts[labelParts.length - 1] : null;
+  const inputModalities = Array.isArray(selectedModel?.architecture?.input_modalities)
+    ? selectedModel.architecture.input_modalities
+    : [];
   const version = status.version || engine.maya_version || null;
   const queued = number(live?.queued) ?? number(status.activity?.queue?.waiting) ?? 0;
   const promptRead = number(live?.prompt_read);
   const promptTotal = number(live?.prompt_total);
+  const activeCount = number(live?.active) ?? number(status.activity?.in_flight) ?? 0;
+  const configuredThreads = number(status.concurrency?.serving) ?? number(engine.parallel) ?? slotPayload.length ?? 1;
+  const threadSnapshot = backendThreadSnapshot(payload, slotPayload, {
+    threadCount: configuredThreads,
+    activeCount,
+    queuedCount: queued,
+    busy,
+    promptTokens,
+    predictedTokens,
+    used,
+    total,
+  });
+  const threadDetails = threadDetailsFor(threadSnapshot);
+  const threadCount = threadDetails.threadCount;
+  const threadBadge = threadDetails.badge;
   const activity = state === 'reading' || state === 'prefill' || state === 'prefilling'
     ? { state: 'prefilling', label: '读取提示词', detail: promptRead != null && promptTotal != null ? `预填充 ${Math.round(promptRead).toLocaleString('en-US')} / ${Math.round(promptTotal).toLocaleString('en-US')} tokens` : (live?.phase || '正在处理提示词') }
     : state === 'generating'
@@ -904,7 +1157,7 @@ async function probeMaya(target, known = null, modelId = null) {
     loaded: Boolean(status.model) && status.unloaded !== true,
     backend: 'Maya',
     url: target.url,
-    model: status.model || modelId || engine.model || null,
+    model: currentModel,
     key: 'maya',
     metrics: { promptSpeed, generationSpeed, promptTokens, predictedTokens },
     slots: {
@@ -913,10 +1166,15 @@ async function probeMaya(target, known = null, modelId = null) {
       total,
       promptTokens,
       predictedTokens,
-      task: busy ? `Maya · ${state === 'reading' ? '读取提示词' : '生成中'}` : null,
-      parallel: number(status.concurrency?.serving),
+      task: busy ? `Maya · ${threadCount > 1 ? `${threadCount}线程 · ` : ''}${state === 'reading' ? '读取提示词' : '生成中'}` : null,
+      parallel: threadCount,
       queued,
-      activeRequests: number(live?.active),
+      activeRequests: threadSnapshot.activeThreads,
+      queuedThreads: threadSnapshot.queuedThreads,
+      threadCount,
+      activeThreads: threadSnapshot.activeThreads,
+      threadDetailsAvailable: threadSnapshot.detailsAvailable,
+      threads: threadSnapshot.threads,
       activity,
     },
     details: {
@@ -924,14 +1182,18 @@ async function probeMaya(target, known = null, modelId = null) {
       architecture,
       quantization,
       parameters: null,
-      format: 'GGUF',
+      format: /gguf/i.test(`${currentModel || ''} ${modelLabel || ''}`) ? 'GGUF' : null,
       backend: 'Maya',
       backendVersion: version ? `Maya ${version}` : 'Maya',
       contextLength: total,
-      parallel: number(status.concurrency?.serving),
+      parallel: threadCount,
+      threadCount,
+      threadBadge,
+      modelCount: models.length || 1,
+      models: models.map((model) => ({ id: model.id, loaded: model.status?.value === 'loaded' })),
       expertSlots: number(engine.expert_slots),
       kvType: typeof engine.kv === 'string' ? engine.kv : null,
-      vision: status.vision?.enabled === true,
+      vision: status.vision?.enabled === true || inputModalities.includes('image'),
     },
     daily: dailyTokensPayload('Maya 累计 · 新增 prompt（不含缓存复用）'),
   };
@@ -941,11 +1203,12 @@ async function probeMaya(target, known = null, modelId = null) {
 async function probeStrata(target, known = null, modelId = null) {
   const status = known || await readStrataStatus(target.url);
   if (!status) return null;
-  let payload = null;
-  try {
-    const response = await fetch(`${target.url}/metrics`, { headers: strataHeaders, signal: AbortSignal.timeout(900) });
-    if (response.ok) payload = await response.json();
-  } catch (_) {}
+  const [payload, slotPayload] = await Promise.all([
+    fetch(`${target.url}/metrics`, { headers: strataHeaders, signal: AbortSignal.timeout(900) })
+      .then((response) => response.ok ? response.json() : null)
+      .catch(() => null),
+    readSlotArray(target.url, strataHeaders),
+  ]);
   const number = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
   const live = payload?.live || null;
   const engine = payload?.engine || {};
@@ -963,9 +1226,31 @@ async function probeStrata(target, known = null, modelId = null) {
   const total = number(engine.max_context) ?? number(status.cache_max_tokens) ?? null;
   if (totals) syncDailyCounters('strata', number(totals.prompt_tokens), number(totals.output_tokens), number(totals.requests), number(totals.since));
   const version = engine.version || status.engine || null;
-  const queued = number(live?.queued) ?? number(status.activity?.queue?.waiting) ?? 0;
   const promptRead = number(live?.prompt_read);
   const promptTotal = number(live?.prompt_total);
+  const activeCount = number(live?.running) ?? number(live?.active) ?? number(status.activity?.in_flight) ?? 0;
+  const queuedCount = [
+    live?.queued,
+    live?.outside_slots,
+    live?.waiting,
+    live?.admitting,
+    status.activity?.queue?.waiting,
+  ].reduce((sum, value) => sum + (Number(value) || 0), 0);
+  const configuredThreads = number(status.concurrency?.serving) ?? number(live?.parallel)
+    ?? number(engine.batch_slots) ?? slotPayload.length ?? 1;
+  const threadSnapshot = backendThreadSnapshot(payload, slotPayload, {
+    threadCount: configuredThreads,
+    activeCount,
+    queuedCount,
+    busy,
+    promptTokens,
+    predictedTokens,
+    used,
+    total,
+  });
+  const threadDetails = threadDetailsFor(threadSnapshot);
+  const threadCount = threadDetails.threadCount;
+  const queued = Math.max(queuedCount, threadDetails.queuedThreads);
   const activity = state === 'reading' || state === 'prefill' || state === 'prefilling'
     ? { state: 'prefilling', label: '读取提示词', detail: promptRead != null && promptTotal != null ? `预填充 ${Math.round(promptRead).toLocaleString('en-US')} / ${Math.round(promptTotal).toLocaleString('en-US')} tokens` : (live?.phase || '正在处理提示词') }
     : state === 'generating'
@@ -989,10 +1274,15 @@ async function probeStrata(target, known = null, modelId = null) {
       total,
       promptTokens,
       predictedTokens,
-      task: busy ? `当前推理请求 · ${state === 'reading' ? '读取提示词' : '生成中'}` : null,
-      parallel: number(status.concurrency?.serving),
+      task: busy ? `${threadCount > 1 ? `${threadCount}线程 · ` : ''}当前推理请求 · ${state === 'reading' ? '读取提示词' : '生成中'}` : null,
+      parallel: threadCount,
       queued,
-      activeRequests: number(live?.active),
+      activeRequests: threadSnapshot.activeThreads,
+      queuedThreads: threadDetails.queuedThreads,
+      threadCount: threadDetails.threadCount,
+      activeThreads: threadDetails.activeThreads,
+      threadDetailsAvailable: threadDetails.threadDetailsAvailable,
+      threads: threadDetails.threads,
       activity,
     },
     details: {
@@ -1004,7 +1294,9 @@ async function probeStrata(target, known = null, modelId = null) {
       backend: 'Strata',
       backendVersion: version ? `Strata ${version}` : 'Strata',
       contextLength: total,
-      parallel: number(status.concurrency?.serving) || number(engine.batch_slots),
+      parallel: threadCount,
+      threadCount: threadDetails.threadCount,
+      threadBadge: threadDetails.badge,
       expertSlots: number(engine.expert_slots),
       kvType: typeof engine.kv === 'string' ? engine.kv : null,
       prefillBatch: number(engine.prefill),
@@ -1051,6 +1343,17 @@ async function probeVllm(target) {
     const used = contextLength && kvUsage != null ? Math.round(contextLength * kvUsage) : null;
     const queued = Number.isFinite(stats.waiting) ? stats.waiting : 0;
     const running = Number.isFinite(stats.running) ? stats.running : 0;
+    const threadSnapshot = backendThreadSnapshot(null, [], {
+      threadCount: 1,
+      activeCount: running,
+      queuedCount: queued,
+      busy: Boolean(stats.active),
+      promptTokens: stats.latestPromptTokens,
+      predictedTokens: stats.latestGeneratedTokens,
+      used,
+      total: contextLength,
+    });
+    const threadDetails = threadDetailsFor(threadSnapshot);
     const phase = running > 0
       ? (stats.generationDelta > 0 ? 'generating' : stats.promptDelta > 0 ? 'prefilling' : 'generating')
       : queued > 0 ? 'queued' : 'waiting';
@@ -1084,14 +1387,20 @@ async function probeVllm(target) {
         total: contextLength,
         promptTokens: stats.latestPromptTokens,
         predictedTokens: stats.latestGeneratedTokens,
-        task: stats.active ? `vLLM · ${running} 运行 / ${queued} 排队` : null,
-        parallel: running || null,
+        task: stats.active ? `vLLM · ${threadDetails.threadCount > 1 ? `${threadDetails.threadCount}线程 · ` : ''}${threadDetails.activeThreads} 运行 / ${threadDetails.queuedThreads} 排队` : null,
+        parallel: threadDetails.threadCount,
         queued,
-        activeRequests: running,
+        activeRequests: threadDetails.activeThreads,
+        queuedThreads: threadDetails.queuedThreads,
+        threadCount: threadDetails.threadCount,
+        activeThreads: threadDetails.activeThreads,
+        threadDetailsAvailable: threadDetails.threadDetailsAvailable,
+        threads: threadDetails.threads,
         kvUsage,
         activity,
       },
       details: {
+        ...threadDetails,
         displayName: model?.id || null,
         architecture: null,
         quantization,
@@ -1100,7 +1409,7 @@ async function probeVllm(target) {
         backend: 'vLLM',
         backendVersion: 'vLLM',
         contextLength,
-        parallel: null,
+        parallel: threadDetails.threadCount,
         kvType: null,
       },
       daily: dailyTokensPayload('vLLM /metrics 增量'),
@@ -1112,20 +1421,42 @@ async function probeVllm(target) {
 
 async function probeLmStudio(target) {
   try {
-    const response = await fetch(`${target.url}/api/v1/models`, { signal: AbortSignal.timeout(900) });
-    if (!response.ok) return null;
-    const data = await response.json();
+    const [modelResponse, slotPayload, props] = await Promise.all([
+      fetch(`${target.url}/api/v1/models`, { signal: AbortSignal.timeout(900) }),
+      readSlotArray(target.url),
+      readSlotProperties(target.url),
+    ]);
+    if (!modelResponse.ok) return null;
+    const data = await modelResponse.json();
     const models = Array.isArray(data.models) ? data.models : [];
     const loadedModel = models.find((model) => Array.isArray(model.loaded_instances) && model.loaded_instances.length > 0);
     const daily = readLmStudioDailyStats();
     if (!loadedModel) return { connected: true, loaded: false, backend: target.name, url: target.url, model: null, metrics: null, slots: null, details: null, daily };
-    const instance = loadedModel.loaded_instances[0] || {};
+    const instances = Array.isArray(loadedModel.loaded_instances) ? loadedModel.loaded_instances : [];
+    const instance = instances[0] || {};
     const config = instance.config || {};
     const conversation = readConversationStats();
     const logStats = readLmStudioLogStats();
     const sameModelConversation = conversation && (!conversation.model || conversation.model === (instance.id || loadedModel.key));
     const localStats = sameModelConversation ? conversation : null;
     const liveStats = logStats && (!localStats || logStats.updatedAt >= localStats.updatedAt) ? logStats : localStats;
+    const contextLength = Number(config.context_length || loadedModel.max_context_length) || null;
+    const used = Number.isFinite(liveStats?.tokenCount) ? Number(liveStats.tokenCount) : null;
+    const promptTokens = liveStats?.promptTokens ?? null;
+    const predictedTokens = liveStats?.predictedTokens ?? null;
+    const activeCount = Math.max(Number(logStats?.activeClientCount) || 0, Boolean(liveStats?.active) ? 1 : 0, slotPayload.filter(slotActive).length);
+    const configuredThreads = Number(config.parallel) || Number(props?.total_slots) || slotPayload.length || 1;
+    const threadSnapshot = backendThreadSnapshot(null, slotPayload, {
+      threadCount: configuredThreads,
+      activeCount,
+      queuedCount: 0,
+      busy: Boolean(liveStats?.active),
+      promptTokens,
+      predictedTokens,
+      used,
+      total: contextLength,
+    });
+    const threadDetails = threadDetailsFor(threadSnapshot);
     return {
       connected: true,
       loaded: true,
@@ -1135,25 +1466,36 @@ async function probeLmStudio(target) {
       metrics: liveStats ? { promptSpeed: liveStats.promptSpeed, generationSpeed: liveStats.generationSpeed, promptTokens: liveStats.promptTokens, predictedTokens: liveStats.predictedTokens } : null,
       slots: {
         active: Boolean(liveStats?.active),
-        used: Number.isFinite(liveStats?.tokenCount) ? liveStats.tokenCount : null,
-        total: Number(config.context_length || loadedModel.max_context_length) || null,
-        promptTokens: liveStats?.promptTokens ?? null,
-        predictedTokens: liveStats?.predictedTokens ?? null,
-        task: liveStats?.active ? (liveStats.lastUserText || liveStats.conversationName || `当前推理请求 · task ${liveStats.taskId || '—'}`) : null,
+        used,
+        total: contextLength,
+        promptTokens,
+        predictedTokens,
+        task: liveStats?.active
+          ? `${threadDetails.threadCount > 1 ? `${threadDetails.threadCount}线程 · ` : ''}${liveStats.lastUserText || liveStats.conversationName || `当前推理请求 · task ${liveStats.taskId || '—'}`}`
+          : null,
+        parallel: threadDetails.threadCount,
+        queued: threadDetails.queuedThreads,
+        activeRequests: threadDetails.activeThreads,
+        queuedThreads: threadDetails.queuedThreads,
+        threadCount: threadDetails.threadCount,
+        activeThreads: threadDetails.activeThreads,
+        threadDetailsAvailable: threadDetails.threadDetailsAvailable,
+        threads: threadDetails.threads,
         activity: liveStats?.active
-          ? { state: 'generating', label: '生成中', detail: '正在输出 token' }
-          : { state: 'waiting', label: '等待请求', detail: '推理槽位空闲' },
+          ? { state: 'generating', label: '生成中', detail: threadDetails.threadCount > 1 ? `${threadDetails.activeThreads} 个客户端正在推理` : '正在输出 token' }
+          : { state: 'waiting', label: '等待请求', detail: threadDetails.threadCount > 1 ? `${threadDetails.threadCount} 个并发槽位空闲` : '推理槽位空闲' },
       },
       details: {
+        ...threadDetails,
         displayName: loadedModel.display_name || loadedModel.key,
         architecture: loadedModel.architecture || null,
         quantization: loadedModel.quantization?.name || null,
         parameters: loadedModel.params_string || null,
         format: loadedModel.format || null,
-        contextLength: Number(config.context_length || loadedModel.max_context_length) || null,
+        contextLength,
         evalBatchSize: Number(config.eval_batch_size) || null,
         physicalBatchSize: Number(config.physical_batch_size) || null,
-        parallel: Number(config.parallel) || null,
+        parallel: threadDetails.threadCount,
         flashAttention: config.flash_attention === true,
         mtp: config.speculative_draft_mtp === true,
         gpuKvCache: config.offload_kv_cache_to_gpu === true,
@@ -1166,32 +1508,62 @@ async function probeLmStudio(target) {
 }
 
 function parseSlots(payload) {
-  const slots = Array.isArray(payload) ? payload : Array.isArray(payload?.slots) ? payload.slots : payload && typeof payload === 'object' ? [payload] : [];
+  const slots = slotArray(payload);
   if (!slots.length) return null;
-  const active = slots.find((slot) => slot.state === 1 || slot.state === 'processing' || slot.is_processing) || slots[0];
-  const number = (...values) => values.find((value) => Number.isFinite(Number(value)));
-  const decoded = number(active.next_token?.[0]?.n_decoded, active.n_decoded, active.n_tokens_predicted);
-  const used = number(active.n_ctx_used, active.n_tokens, (Number.isFinite(Number(active.n_prompt_tokens)) && Number.isFinite(Number(decoded))) ? Number(active.n_prompt_tokens) + Number(decoded) : null, active.n_prompt_tokens_processed);
-  const total = number(active.n_ctx, active.context_size, active.n_ctx_train);
-  const promptTokens = number(active.n_prompt_tokens, active.n_prompt_tokens_processed, active.prompt_tokens);
-  const predictedTokens = number(active.n_tokens_predicted, active.tokens_predicted, active.n_generated_tokens, decoded);
-  const activeTask = active.state === 1 || active.state === 'processing' || active.is_processing;
-  const processed = number(active.n_prompt_tokens_processed, active.prompt_tokens_processed);
+  const flatSlot = (slot) => ({
+    ...(slot && typeof slot === 'object' ? slot : {}),
+    ...(slot?.metrics && typeof slot.metrics === 'object' ? slot.metrics : {}),
+    ...(slot?.request && typeof slot.request === 'object' ? slot.request : {}),
+    ...(slot?.progress && typeof slot.progress === 'object' ? slot.progress : {}),
+  });
+  const number = (...values) => values.map((value) => Number(value)).find(Number.isFinite);
+  const activeSlots = slots.filter(slotActive);
+  const queuedSlots = slots.filter(slotQueued);
+  const sumField = (...keys) => {
+    const values = slots.map((item) => {
+      const slot = flatSlot(item);
+      return number(...keys.map((key) => slot[key]));
+    }).filter(Number.isFinite);
+    return values.length ? values.reduce((total, value) => total + value, 0) : null;
+  };
+  const maxField = (...keys) => {
+    const values = slots.map((item) => {
+      const slot = flatSlot(item);
+      return number(...keys.map((key) => slot[key]));
+    }).filter(Number.isFinite);
+    return values.length ? Math.max(...values) : null;
+  };
+
+  const chosen = flatSlot(activeSlots[0] || slots[0]);
+  const activeTask = activeSlots.length > 0;
+  const decoded = sumField('n_decoded', 'next_token.0.n_decoded', 'n_tokens_predicted', 'generated_tokens', 'generated', 'output_tokens');
+  let promptTokens = sumField('n_prompt_tokens', 'prompt_tokens', 'input_tokens');
+  let predictedTokens = sumField('n_tokens_predicted', 'tokens_predicted', 'n_generated_tokens', 'generated_tokens', 'output_tokens', 'generated');
+  let used = sumField('n_ctx_used', 'context_used', 'context_tokens', 'held_tokens', 'n_tokens');
+  if (used === null && promptTokens !== null && predictedTokens !== null) used = promptTokens + predictedTokens;
+  const total = maxField('n_ctx', 'context_length', 'context_size', 'n_ctx_train');
   const phase = activeTask ? (Number(decoded) > 0 ? 'generating' : 'prefilling') : 'waiting';
-  const label = phase === 'generating' ? '生成中' : phase === 'prefilling' ? '读取提示词' : '等待请求';
-  const detail = phase === 'prefilling' && promptTokens != null && processed != null
-    ? `预填充 ${Math.round(Number(processed)).toLocaleString('en-US')} / ${Math.round(Number(promptTokens)).toLocaleString('en-US')} tokens`
-    : phase === 'generating' && decoded != null
-      ? `已生成 ${Math.round(Number(decoded)).toLocaleString('en-US')} tokens`
-      : activeTask ? '模型正在处理请求' : '推理槽位空闲';
+  const processed = sumField('n_prompt_tokens_processed', 'prompt_tokens_processed', 'prompt_read');
+  const label = activeTask ? (phase === 'generating' ? '生成中' : '读取提示词') : '等待请求';
+  const concurrencyNote = activeTask && activeSlots.length > 1 ? `${activeSlots.length} 个线程运行中`
+    : queuedSlots.length ? `${queuedSlots.length} 个客户端排队` : '推理槽位空闲';
+  const detail = phase === 'prefilling' && promptTokens !== null && processed !== null && activeSlots.length === 1
+    ? `预填充 ${Math.round(processed).toLocaleString('en-US')} / ${Math.round(promptTokens).toLocaleString('en-US')} tokens`
+    : phase === 'generating' && decoded !== null && activeSlots.length === 1
+      ? `已生成 ${Math.round(decoded).toLocaleString('en-US')} tokens`
+      : activeTask ? `${concurrencyNote} · 模型正在处理请求` : concurrencyNote;
+
   return {
-    active: Boolean(activeTask),
-    used: used == null ? null : Number(used),
-    total: total == null ? null : Number(total),
-    promptTokens: promptTokens == null ? null : Number(promptTokens),
-    predictedTokens: predictedTokens == null ? null : Number(predictedTokens),
-    decodedTokens: decoded == null ? null : Number(decoded),
-    task: activeTask ? `当前推理请求 · task ${active.id_task ?? '—'}` : null,
+    active: activeTask,
+    used: used === null ? null : Number(used),
+    total: total === null ? null : Number(total),
+    promptTokens: promptTokens === null ? null : Number(promptTokens),
+    predictedTokens: predictedTokens === null ? null : Number(predictedTokens),
+    decodedTokens: decoded === null ? null : Number(decoded),
+    activeSlotCount: activeSlots.length,
+    queuedSlotCount: queuedSlots.length,
+    slotCount: slots.length,
+    task: activeTask ? `${activeSlots.length > 1 ? `${activeSlots.length}线程 · ` : ''}当前推理请求 · task ${chosen.id_task ?? '—'}` : null,
     activity: { state: phase, label, detail },
   };
 }

@@ -4,7 +4,7 @@
   const fields = [
     { key: 'vllmUrl', name: 'vLLM / 1Cat', hint: '默认 :8080' },
     { key: 'strataUrl', name: 'Strata', hint: '默认 :8081' },
-    { key: 'mayaUrl', name: 'Maya-S', hint: '默认 :8082' },
+    { key: 'mayaUrl', name: 'Maya-S / Inkling', hint: '默认 :8083' },
     { key: 'llamaUrl', name: 'llama.cpp', hint: '默认 :8089' },
     { key: 'lmStudioUrl', name: 'LM Studio', hint: '默认 :1234' },
   ];

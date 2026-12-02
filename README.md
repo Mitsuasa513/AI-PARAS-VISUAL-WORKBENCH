@@ -1,10 +1,28 @@
 # Local AI Workbench / （老板视察喜欢的）本地AI工作台
 
 Zero-dependency, browser-based local monitoring dashboard for GPU, token
-generation speed (llama.cpp / LM Studio), power, CPU, memory, and daily
-token totals.
+generation speed (vLLM / llama.cpp / LM Studio / Strata / Maya), power, CPU,
+memory, and daily token totals.
 
-零依赖的本地监控面板，基于浏览器运行，实时显示 GPU 状态、token 生成速度（llama.cpp / LM Studio）、功耗、CPU、内存以及每日 token 总量。
+零依赖的本地监控面板，基于浏览器运行，实时显示 GPU 状态、token 生成速度（vLLM / llama.cpp / LM Studio / Strata / Maya）、功耗、CPU、内存以及每日 token 总量。
+
+## 20261202更新
+- Maya 增加通用模型识别，支持 `inkling-2-mini` 等模型，不再把 Maya 模型固定识别为 DeepSeek；
+- 面板现在会读取 Maya 的模型列表、当前模型、上下文、量化、视觉能力、Maya 版本和累计用量；
+- Maya、Strata、llama.cpp、vLLM 和 LM Studio 统一识别线程/并发槽位，不再只支持 Maya；
+- 1–3 路并发时，当前推理实例会标注 `【2线程】` 或 `【3线程】`；多客户端同时访问或排队时，也按最多 3 路计入；
+- 上下文占用、会话输入与输出会按线程 `T1 / T2 / T3` 分开显示；后端提供逐槽数据时直接显示每路明细，只提供聚合值时保留线程状态，不伪造数字；
+- 会话用量卡每个线程的合计 TOKEN 放大并居中显示，输入、输出数字同步加大，整体布局不变；
+- Maya 默认地址调整为 `http://127.0.0.1:8083`，也可在后端设置里直接修改并测试连接。
+
+## 20261202 Update
+- Added generic Maya model discovery, including `inkling-2-mini`, instead of assuming a DeepSeek model.
+- Reads Maya model lists, active model, context, quantization, vision support, Maya version, and cumulative usage.
+- Thread and concurrency-slot discovery now works for Maya, Strata, llama.cpp, vLLM, and LM Studio—not only Maya.
+- With 1–3 parallel requests, the current instance is labelled `[2 threads]` or `[3 threads]`. Simultaneous client access and queued requests also count toward the maximum of 3 displayed slots.
+- Context use, session input, and session output are split across `T1 / T2 / T3`. Per-slot values are shown when the backend provides them; aggregate-only values never become fake per-thread numbers.
+- Each thread's total token count is larger and centered, with larger input/output values, while the overall layout remains unchanged.
+- Maya now defaults to `http://127.0.0.1:8083` and remains configurable through Backend Settings.
 
 ## 20261109更新
 - 增加安全措施，防止未经授权的API-KEY获取；
@@ -83,7 +101,7 @@ Open <http://127.0.0.1:4173> after startup. 启动浏览器输入地址即可启
 
 ## Skins / 皮肤
 
-本工作台提供了5套皮肤 / 5 SKINS OFFERED IN THIS WORKBENCH 
+本工作台提供了5套皮肤 / 5 SKINS OFFERED IN THIS WORKBENCH
 
 | Skin            | EFFECT                   |
 |-----------------|-----------------------|
@@ -98,7 +116,10 @@ Open <http://127.0.0.1:4173> after startup. 启动浏览器输入地址即可启
 | Variable       | Default                  |
 |----------------|--------------------------|
 | `PORT`         | `4173`                   |
-| `LLAMA_URL`    | `http://127.0.0.1:8080` |
+| `VLLM_URL`     | `http://127.0.0.1:8080` |
+| `STRATA_URL`   | `http://127.0.0.1:8081` |
+| `MAYA_URL`     | `http://127.0.0.1:8083` |
+| `LLAMA_URL`    | `http://127.0.0.1:8089` |
 | `LMSTUDIO_URL` | `http://127.0.0.1:1234` |
 
 ## Data Sources (priority order) / 数据来源
@@ -106,7 +127,10 @@ Open <http://127.0.0.1:4173> after startup. 启动浏览器输入地址即可启
 1. `nvidia-smi` – GPU name, utilisation, memory, temp, power, fan, P-state
 2. LM Studio `server-logs/` – per-request prompt/eval tokens, daily totals
 3. LM Studio `conversations/` – fallback per-conversation stats
-4. llama.cpp `/metrics` or `/slots` – prompt & generation tok/s
-5. Demo data – clearly labelled when no real source is reachable
+4. Maya `/v1/models`, `/v1/status`, `/metrics`, `/slots` – models, context, tokens and 1–3 thread details
+5. Strata `/v1/status` + `/metrics` – model, speed, hardware and daily counters
+6. vLLM `/v1/models` + `/metrics` – model, throughput, KV usage and daily counters
+7. llama.cpp `/metrics` or `/slots` – prompt & generation tok/s
+8. Demo data – clearly labelled when no real source is reachable
 
 The server binds to `127.0.0.1` only. No data leaves the local machine.
