@@ -292,8 +292,15 @@ function inference(inference) {
     ? `${inference.model}${threadBadge ? ` · ${localized(`${threadCount}线程`, `${threadCount} threads`)}` : ''}`
     : localized('未加载模型', 'Model not loaded');
   const modelCount = Number(details.modelCount);
+  const profileTags = [];
+  if (details.modelFamily) profileTags.push(details.modelFamily);
+  if (details.moe && (details.moe.total || details.moe.active)) profileTags.push(`MoE ${details.moe.total || '?'}-A${details.moe.active || '?'}`);
+  if (details.vision) profileTags.push(localized('视觉', 'vision'));
+  if (details.speculative) profileTags.push(localized('投机解码', 'speculative'));
+  if (inference.discovered) profileTags.push(localized('端口自动发现', 'auto-discovered port'));
+  const tagText = profileTags.length ? ` · ${profileTags.join(' · ')}` : '';
   set('modelMeta', loaded
-    ? `${inference.url || '本机后端'} · ${activity.label}${Number.isFinite(modelCount) && modelCount > 1 ? localized(` · 后端 ${modelCount} 个模型`, ` · ${modelCount} models`) : ''}`
+    ? `${inference.url || '本机后端'} · ${activity.label}${tagText}${Number.isFinite(modelCount) && modelCount > 1 ? localized(` · 后端 ${modelCount} 个模型`, ` · ${modelCount} models`) : ''}`
     : '等待本机后端上报模型参数');
   set('modelArch', loaded ? (details.architecture || '—') : '—');
   set('modelQuant', loaded ? (details.quantization || details.kvType || '—') : '—');
@@ -308,7 +315,9 @@ function inference(inference) {
     ? '—'
     : Number.isFinite(Number(expertCount))
       ? (engineKey.includes('strata') ? '内存→显存' : engineKey.includes('maya') ? '显存专家槽' : '后端上报')
-      : '不适用');
+      : details.moe
+        ? localized(`MoE · 总 ${details.moe.total || '?'} / 激活 ${details.moe.active || '?'}`, `MoE · ${details.moe.total || '?'} total / ${details.moe.active || '?'} active`)
+        : '不适用');
   $('modelEngine').title = loaded ? `推理引擎 · ${engineVersion}` : '推理引擎';
   $('modelExperts').title = loaded && Number.isFinite(Number(expertCount)) ? `后端上报专家数 · ${fmt(expertCount)}` : '当前引擎未提供专家数';
   set('activityLabel', activity.label || '等待请求');

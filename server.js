@@ -10,6 +10,23 @@ const STRATA_API_KEY = process.env.STRATA_API_KEY || '';
 const strataHeaders = STRATA_API_KEY ? { Authorization: `Bearer ${STRATA_API_KEY}` } : {};
 const VLLM_API_KEY = process.env.VLLM_API_KEY || '';
 const vllmHeaders = VLLM_API_KEY ? { Authorization: `Bearer ${VLLM_API_KEY}` } : {};
+// llama.cpp 也可以开 --api-key（Qwen4 启动器默认就开）。Key 来源优先级：
+// LLAMA_API_KEY > STRATA_API_KEY（Qwen4 与 Strata 共用同一把）> 本机 key 文件（仅回环地址自动使用）。
+const LLAMA_API_KEY_FILE = path.join(os.homedir(), '.config', 'qwen4', 'api-key');
+const LLAMA_ENV_API_KEY = process.env.LLAMA_API_KEY || process.env.STRATA_API_KEY || '';
+const LLAMA_KEY_FILE_VALUE = (() => {
+  try { return fs.readFileSync(LLAMA_API_KEY_FILE, 'utf8').trim(); } catch (_) { return ''; }
+})();
+function isLoopbackUrl(value) {
+  try {
+    const host = new URL(value).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch (_) { return false; }
+}
+function llamaHeadersFor(baseUrl) {
+  const key = LLAMA_ENV_API_KEY || (isLoopbackUrl(baseUrl) ? LLAMA_KEY_FILE_VALUE : '');
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
 const ROOT = __dirname;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -81,7 +98,7 @@ const BACKEND_TEST_TARGETS = Object.freeze({
   vllmUrl: { name: 'vLLM', path: '/v1/models', headers: () => vllmHeaders },
   strataUrl: { name: 'Strata', path: '/v1/status', headers: () => strataHeaders },
   mayaUrl: { name: 'Maya', path: '/v1/status', headers: () => strataHeaders },
-  llamaUrl: { name: 'llama.cpp', path: '/v1/models', headers: () => ({}) },
+  llamaUrl: { name: 'llama.cpp', path: '/v1/models', headers: (url) => llamaHeadersFor(url) },
   lmStudioUrl: { name: 'LM Studio', path: '/api/v1/models', headers: () => ({}) },
 });
 const previousMetrics = new Map();
@@ -731,10 +748,28 @@ async function probeInference(preferred = 'auto') {
   }
   const wanted = preferred === 'strata' && !targets.some((target) => target.key === 'strata') ? 'llama' : preferred;
   const ordered = wanted && wanted !== 'auto' ? [...targets.filter((target) => target.key === wanted), ...targets.filter((target) => target.key !== wanted)] : targets;
-  const results = (await Promise.all(ordered.map((target) => probeTarget(target)))).filter(Boolean);
+  const reserved = new Set([settings.vllmUrl, settings.strataUrl, settings.mayaUrl, settings.lmStudioUrl].filter(Boolean));
+  const results = (await Promise.all(ordered.map((target) => (
+    target.type === 'llama' ? probeLlamaWithDiscovery(target, reserved) : probeTarget(target)
+  )))).filter(Boolean);
   const selected = results[0];
   const backends = results.map((result) => ({ key: result.key, name: result.backend, loaded: Boolean(result.loaded), model: result.model || null }));
   return selected ? { ...selected, backends } : { connected: false, loaded: false, backend: '未检测到推理后端', url: null, model: null, metrics: null, slots: null, details: null, key: null, backends };
+}
+
+// llama.cpp 的端口不固定（Qwen4 启动器用 8082，llama-server 默认 8089）。
+// 配置地址探不到时，按候选端口再试一次，避免“明明在跑却显示后端未连接”。
+const LLAMA_DISCOVERY_PORTS = [8082, 8089];
+async function probeLlamaWithDiscovery(target, reservedUrls = new Set()) {
+  const candidates = [target.url, ...LLAMA_DISCOVERY_PORTS.map((port) => `http://127.0.0.1:${port}`)]
+    .filter((url, index, list) => list.indexOf(url) === index && !reservedUrls.has(url));
+  let fallback = null;
+  for (const url of candidates) {
+    const result = await probeTarget({ ...target, url });
+    if (result && result.loaded) return { ...result, url, discovered: url !== target.url };
+    if (!fallback && result) fallback = { ...result, url };
+  }
+  return fallback;
 }
 
 async function probeTarget(target) {
@@ -754,11 +789,13 @@ async function probeTarget(target) {
       if (lmStatus) return { ...lmStatus, key: target.key, backends: undefined };
     }
     if (target.type === 'strata') return await probeStrata(target);
-    const response = await fetch(`${target.url}/v1/models`, { signal: AbortSignal.timeout(700) });
+    const genericHeaders = target.type === 'llama' ? llamaHeadersFor(target.url) : {};
+    const response = await fetch(`${target.url}/v1/models`, { headers: genericHeaders, signal: AbortSignal.timeout(700) });
     if (!response.ok) return null;
     const data = await response.json();
     const models = Array.isArray(data.data) ? data.data.filter((item) => item && item.id) : [];
     const model = models[0];
+    const modelMeta = model?.meta && typeof model.meta === 'object' ? model.meta : null;
     const loaded = models.length > 0;
     // llama.cpp、Strata 与 Maya 都是 OpenAI 兼容、默认端口也一样，靠 /v1/status 才能分辨。
     const mayaStatus = await readMayaStatus(target.url);
@@ -769,7 +806,7 @@ async function probeTarget(target) {
     let metricsCounters = null;
     let metricsStart = null;
     if (loaded) try {
-      const metricsResponse = await fetch(`${target.url}/metrics`, { signal: AbortSignal.timeout(700) });
+      const metricsResponse = await fetch(`${target.url}/metrics`, { headers: genericHeaders, signal: AbortSignal.timeout(700) });
       if (metricsResponse.ok) {
         metrics = parseMetrics(await metricsResponse.text(), target.name);
         const counters = metrics?.counters;
@@ -785,10 +822,10 @@ async function probeTarget(target) {
     let slotProps = null;
     if (loaded) {
       const [fetchedSlots, fetchedProps] = await Promise.all([
-        fetch(`${target.url}/slots`, { signal: AbortSignal.timeout(700) })
+        fetch(`${target.url}/slots`, { headers: genericHeaders, signal: AbortSignal.timeout(700) })
           .then((response) => response.ok ? response.json() : [])
           .catch(() => []),
-        readSlotProperties(target.url),
+        readSlotProperties(target.url, genericHeaders),
       ]);
       slotPayload = slotArray(fetchedSlots);
       slotProps = fetchedProps;
@@ -838,16 +875,59 @@ async function probeTarget(target) {
         threadDetailsAvailable: genericThreadSnapshot.detailsAvailable,
         threads: genericThreadSnapshot.threads,
       } : slots,
-      details: genericThreadSnapshot ? {
+      details: genericThreadSnapshot ? applyModelProfile({
         ...threadDetailsFor(genericThreadSnapshot),
         displayName: model?.id || null,
         backend: target.name,
         contextLength: slots?.total ?? null,
-      } : null,
+        format: /gguf/i.test(`${model?.id || ''} ${slotProps?.model_path || ''}`) ? 'GGUF' : null,
+        parameters: Number.isFinite(Number(modelMeta?.n_params)) ? Number(modelMeta.n_params) : null,
+        quantization: quantizationFromModel(model?.id, modelMeta, slotProps),
+        vision: slotProps?.modalities?.vision === true ? true : null,
+        speculative: slotPayload.some((slot) => slot?.speculative === true
+          || String(slot?.params?.['speculative.types'] || '').includes('draft-mtp')) ? 'MTP' : null,
+      }, { modelId: model?.id, meta: modelMeta, props: slotProps }) : null,
       key: target.key,
       daily: target.type === 'llama' ? dailyTokensPayload(metricsCounters ? 'llama.cpp /metrics 增量' : 'llama.cpp /slots 增量') : null,
     };
   } catch (_) { return null; }
+}
+
+// 模型档案：把“模型名 → 架构 / MoE / 视觉 / 投机解码”这类引擎不一定会自述的信息补全。
+const MODEL_PROFILES = [
+  {
+    id: 'qwen4',
+    match: /qwen[-_ ]?4/i,
+    family: 'Qwen4',
+    architecture: 'Qwen4 · 混合注意力',
+    moe: { total: '35B', active: '3B' },
+    vision: true,
+    speculative: 'MTP',
+  },
+];
+function modelProfileFor(modelId) {
+  const text = String(modelId || '');
+  return MODEL_PROFILES.find((profile) => profile.match.test(text)) || null;
+}
+function quantizationFromModel(modelId, meta, props) {
+  const sources = [props?.model_path, meta?.ftype, props?.model_ftype, modelId].filter(Boolean);
+  for (const source of sources) {
+    const match = String(source).match(/\b(?:UD-)?(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|FP\d+|NVFP4|MXFP4|AWQ|GPTQ|INT\d+)\b/i);
+    if (match) return match[0].replace(/^UD-/i, '').toUpperCase();
+  }
+  return null;
+}
+function applyModelProfile(details, context = {}) {
+  const profile = modelProfileFor(context.modelId || details?.displayName);
+  if (!details || !profile) return details;
+  details.modelFamily = profile.family;
+  if (!details.architecture) details.architecture = profile.architecture;
+  if (!details.quantization) details.quantization = quantizationFromModel(context.modelId, context.meta, context.props);
+  if (details.parameters == null && Number.isFinite(Number(context.meta?.n_params))) details.parameters = Number(context.meta.n_params);
+  if (profile.moe && !details.moe) details.moe = profile.moe;
+  if (details.vision == null && profile.vision != null) details.vision = profile.vision;
+  if (!details.speculative && profile.speculative) details.speculative = profile.speculative;
+  return details;
 }
 
 // Strata 的自述接口：/v1/status 给出模型、上下文窗口、并发与上一次请求的计时（llama.cpp 命名）。
@@ -1177,7 +1257,7 @@ async function probeMaya(target, known = null, modelId = null) {
       threads: threadSnapshot.threads,
       activity,
     },
-    details: {
+    details: applyModelProfile({
       displayName: modelLabel || status.model || engine.model || null,
       architecture,
       quantization,
@@ -1194,7 +1274,7 @@ async function probeMaya(target, known = null, modelId = null) {
       expertSlots: number(engine.expert_slots),
       kvType: typeof engine.kv === 'string' ? engine.kv : null,
       vision: status.vision?.enabled === true || inputModalities.includes('image'),
-    },
+    }, { modelId: modelLabel || status.model || engine.model || null }),
     daily: dailyTokensPayload('Maya 累计 · 新增 prompt（不含缓存复用）'),
   };
 }
@@ -1285,7 +1365,7 @@ async function probeStrata(target, known = null, modelId = null) {
       threads: threadDetails.threads,
       activity,
     },
-    details: {
+    details: applyModelProfile({
       displayName: status.model || engine.model || null,
       architecture: null,
       quantization: null,
@@ -1301,7 +1381,7 @@ async function probeStrata(target, known = null, modelId = null) {
       kvType: typeof engine.kv === 'string' ? engine.kv : null,
       prefillBatch: number(engine.prefill),
       vision: status.vision?.enabled === true,
-    },
+    }, { modelId: status.model || modelId || engine.model || null }),
     daily: dailyTokensPayload('Strata 累计计数'),
   };
 }
@@ -1820,7 +1900,7 @@ async function testBackendEndpoint(key, baseUrl) {
   const endpoint = `${baseUrl}${target.path}`;
   try {
     const response = await fetch(endpoint, {
-      headers: target.headers(),
+      headers: target.headers(baseUrl),
       signal: AbortSignal.timeout(2500),
     });
     let payload = null;
@@ -1835,7 +1915,10 @@ async function testBackendEndpoint(key, baseUrl) {
       endpoint,
       ok: response.ok,
       status: response.status,
-      detail: response.ok ? (summary ? `连接成功 · ${summary}` : '连接成功') : `HTTP ${response.status}`,
+      detail: response.ok
+        ? (summary ? `连接成功 · ${summary}` : '连接成功')
+        : response.status === 401 ? 'HTTP 401 · 该后端启用了 API Key，请设置对应环境变量'
+          : `HTTP ${response.status}`,
     };
   } catch (error) {
     const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';

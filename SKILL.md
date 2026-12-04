@@ -81,6 +81,7 @@ Then open <http://127.0.0.1:4173> in a browser.
 | `VLLM_API_KEY`| empty                      | Bearer token for protected vLLM endpoints      |
 | `MAYA_URL`    | `http://127.0.0.1:8083`   | Maya server URL                                |
 | `LLAMA_URL`   | `http://127.0.0.1:8089`   | llama.cpp server URL (also used to spot Strata) |
+| `LLAMA_API_KEY` | empty                   | Bearer token for llama.cpp servers started with `--api-key` (Qwen4); falls back to `STRATA_API_KEY`, then `~/.config/qwen4/api-key` on loopback |
 | `LMSTUDIO_URL`| `http://127.0.0.1:1234`   | LM Studio server URL                           |
 | `STRATA_URL`  | `http://127.0.0.1:8081`   | Strata server URL, only needed on its own port |
 
@@ -114,6 +115,14 @@ Then open <http://127.0.0.1:4173> in a browser.
   counters into `.daily-tokens.json` (local date, resets at midnight). For
   llama.cpp the `/metrics` counters are exact but need `--metrics`; the
   `/slots` fallback can miss a request that starts and ends between two polls.
+- The Backend Settings trigger lives in the top toolbar next to Refresh; it falls
+  back to the floating bottom-right pill if a skin has no toolbar.
+- llama.cpp is auto-discovered: if the configured URL is dead, :8082 and :8089 are
+  probed (skipping ports reserved by vLLM / Strata / Maya / LM Studio), so the
+  Qwen4 launcher on :8082 is picked up without any configuration.
+- Model profiles enrich the inference card for models the engine does not fully
+  describe (currently Qwen4: family, hybrid-attention architecture, MoE 35B-A3B,
+  vision, MTP speculative decoding).
 - Multi-thread detail uses per-slot token fields when any backend exposes
   them. If a backend exposes only aggregate live values, the panel still counts
   configured slots, active requests and queued clients (up to 3) and labels

@@ -5,7 +5,7 @@
     { key: 'vllmUrl', name: 'vLLM / 1Cat', hint: '默认 :8080' },
     { key: 'strataUrl', name: 'Strata', hint: '默认 :8081' },
     { key: 'mayaUrl', name: 'Maya-S / Inkling', hint: '默认 :8083' },
-    { key: 'llamaUrl', name: 'llama.cpp', hint: '默认 :8089' },
+    { key: 'llamaUrl', name: 'llama.cpp', hint: '默认 :8089 · 兼容 Qwen4 :8082' },
     { key: 'lmStudioUrl', name: 'LM Studio', hint: '默认 :1234' },
   ];
 
@@ -36,7 +36,7 @@
             </label>
           `).join('')}
         </div>
-        <p class="bsw-note">填写服务根地址，不要附加 <code>/v1</code>。留空会恢复该后端默认地址；API Key 仍由启动脚本或环境变量提供。</p>
+        <p class="bsw-note">填写服务根地址，不要附加 <code>/v1</code>。留空会恢复该后端默认地址；API Key 仍由启动脚本或环境变量提供（llama.cpp 开了 <code>--api-key</code> 时设 <code>LLAMA_API_KEY</code>，回环地址也会自动读取本机 <code>~/.config/qwen4/api-key</code>）。</p>
         <div class="bsw-status" id="bsw-status" role="status" aria-live="polite">正在读取当前配置…</div>
         <div class="bsw-actions">
           <button class="bsw-button" id="bsw-test" type="button">测试全部连接</button>
@@ -63,6 +63,23 @@
   let loaded = false;
   let loading = null;
   let previousFocus = null;
+
+  // 触发按钮优先内嵌到顶栏“刷新”按钮旁边；页面没有顶栏时退回右下角悬浮。
+  const toolbarAnchor = document.getElementById('refreshBtn');
+  let inline = false;
+  if (toolbarAnchor && toolbarAnchor.parentElement) {
+    toolbarAnchor.parentElement.insertBefore(trigger, toolbarAnchor.nextSibling);
+    trigger.classList.add('bsw-trigger--inline');
+    inline = true;
+  }
+
+  function anchorPanel() {
+    if (!inline) return;
+    const rect = trigger.getBoundingClientRect();
+    panel.style.top = `${Math.round(rect.bottom + 10)}px`;
+    panel.style.right = `${Math.max(12, Math.round(window.innerWidth - rect.right))}px`;
+    panel.style.bottom = 'auto';
+  }
 
   function currentValues() {
     return Object.fromEntries([...inputs].map(([key, input]) => [key, input.value.trim()]));
@@ -132,6 +149,7 @@
     previousFocus = document.activeElement;
     panel.hidden = false;
     backdrop.hidden = false;
+    anchorPanel();
     trigger.setAttribute('aria-expanded', 'true');
     loadSettings();
     requestAnimationFrame(() => root.querySelector('#bsw-close').focus());
@@ -144,6 +162,7 @@
     if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus();
   }
 
+  window.addEventListener('resize', () => { if (!panel.hidden) anchorPanel(); });
   trigger.addEventListener('click', openPanel);
   root.querySelector('#bsw-close').addEventListener('click', closePanel);
   root.querySelector('#bsw-cancel').addEventListener('click', closePanel);

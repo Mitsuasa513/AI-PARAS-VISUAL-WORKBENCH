@@ -1,4 +1,6 @@
-#backend-settings-root {
+/* 颜色变量挂在 :root 上：触发按钮可能被移进顶栏（脱离 #backend-settings-root），
+   挂在 root 上会让移出后的按钮取不到变量。color-scheme / 字体仍只作用于面板容器。 */
+:root {
   --bsw-bg: #111814;
   --bsw-panel: rgba(18, 27, 22, 0.97);
   --bsw-panel-strong: #16221b;
@@ -10,6 +12,9 @@
   --bsw-accent-strong: #c3f5cb;
   --bsw-danger: #ff9f9f;
   --bsw-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+}
+
+#backend-settings-root {
   color-scheme: dark;
   font-family: "Segoe UI", "Noto Sans SC", sans-serif;
 }
@@ -343,4 +348,32 @@
   .bsw-trigger {
     transition: none;
   }
+}
+
+/* 触发按钮内嵌进顶栏（刷新按钮旁）时：取消右下角悬浮定位，
+   配色改为继承工具栏文字色，深色 / 浅色皮肤都能读清。 */
+.bsw-trigger.bsw-trigger--inline {
+  position: static;
+  right: auto;
+  bottom: auto;
+  z-index: auto;
+  width: auto;
+  height: 27px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  box-shadow: none;
+  backdrop-filter: none;
+  font: 600 10px/1 var(--mono, "Segoe UI", "Noto Sans SC", sans-serif);
+  letter-spacing: 0.05em;
+  opacity: 0.82;
+}
+
+.bsw-trigger.bsw-trigger--inline:hover {
+  border-color: currentColor;
+  background: rgba(127, 127, 127, 0.14);
+  opacity: 1;
+  transform: none;
 }
