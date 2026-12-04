@@ -6,16 +6,16 @@ memory, and daily token totals.
 
 零依赖的本地监控面板，基于浏览器运行，实时显示 GPU 状态、token 生成速度（vLLM / llama.cpp / LM Studio / Strata / Maya）、功耗、CPU、内存以及每日 token 总量。
 
-## 20261204更新
+## 20261204更新🪐
 - 「后端设置」按钮从右下角悬浮胶囊移进顶栏，紧挨刷新按钮；五套皮肤通用，浅色皮肤自动继承工具栏配色；
 - llama.cpp 接入补全：支持 `--api-key`（`LLAMA_API_KEY`，或复用 `STRATA_API_KEY`，回环地址会自动读取 `~/.config/qwen4/api-key`）；配置端口探不到时自动探测 :8082 / :8089，Qwen4 启动器开箱即连；
-- 新增 Qwen4 模型档案：识别 `Qwen4-*` 模型名，补全架构（混合注意力）、量化档（Q4_K_XL / Q6_K_XL）、MoE 35B-A3B、视觉与 MTP 投机解码标签；
+- 🪐新增 Qwen4 模型档案：识别 `Qwen4-*` 模型名，补全架构（混合注意力）、量化档（Q4_K_XL / Q6_K_XL）、MoE 35B-A3B、视觉与 MTP 投机解码标签；
 - 推理信息卡新增模型标签行（家族 / MoE / 视觉 / 投机解码 / 端口自动发现）；引擎未上报专家数时，专家数一格显示 MoE 总参 / 激活参。
 
 ## 20261204 Update
 - The Backend Settings button moved from the floating bottom-right pill into the top toolbar, right next to Refresh — all five skins, with theme-aware colors on light skins.
 - llama.cpp integration completed: supports `--api-key` (`LLAMA_API_KEY`, reusing `STRATA_API_KEY`, or auto-reading `~/.config/qwen4/api-key` on loopback). When the configured port is dead it auto-probes :8082 and :8089, so the Qwen4 launcher works out of the box.
-- Added a Qwen4 model profile: recognizes `Qwen4-*` model ids and fills in architecture (hybrid attention), quantization (Q4_K_XL / Q6_K_XL), MoE 35B-A3B, vision and MTP speculative-decoding tags.
+- 🪐Added a Qwen4 model profile: recognizes `Qwen4-*` model ids and fills in architecture (hybrid attention), quantization (Q4_K_XL / Q6_K_XL), MoE 35B-A3B, vision and MTP speculative-decoding tags.
 - The inference card now shows model tag chips (family / MoE / vision / speculative / auto-discovered port); the expert field falls back to MoE total/active params when the engine reports none.
 
 ## 20261202更新
@@ -117,11 +117,11 @@ Open <http://127.0.0.1:4173> after startup. 启动浏览器输入地址即可启
 
 | Skin            | EFFECT                   |
 |-----------------|-----------------------|
-| Native Console  | ![NEXUS v2.0.1 Native Console](screenshots/v2.0.1/01-native-console.png) |
-| Neon Matrix     | ![NEXUS v2.0.1 Neon Matrix](screenshots/v2.0.1/02-neon-matrix.png) |
-| Minimal Native  | ![NEXUS v2.0.1 Minimal Native](screenshots/v2.0.1/03-minimal-native.png) |
-| Cloud Scroll    | ![NEXUS v2.0.1 Cloud Scroll](screenshots/v2.0.1/04-cloud-scroll.png) |
-| Emerald Garden  | ![NEXUS v2.0.1 Emerald Garden](screenshots/v2.0.1/05-emerald-garden.png) |
+| Native Console  | ![NEXUS v2.0.1 Native Console](screenshots/v2.2.0/01-native-console.png) |
+| Neon Matrix     | ![NEXUS v2.0.1 Neon Matrix](screenshots/v2.2.0/02-neon-matrix.png) |
+| Minimal Native  | ![NEXUS v2.0.1 Minimal Native](screenshots/v2.2.0/03-minimal-native.png) |
+| Cloud Scroll    | ![NEXUS v2.0.1 Cloud Scroll](screenshots/v2.2.0/04-cloud-scroll.png) |
+| Emerald Garden  | ![NEXUS v2.0.1 Emerald Garden](screenshots/v2.2.0/05-emerald-garden.png) |
 
 ## Environment Variables / 环境变量
 
